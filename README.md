@@ -55,6 +55,9 @@ structure Glm : GLM
 
 val parseObj : string -> mesh
 
+type corner = { v : int, vt : int, vn : int }   (* 0-based; ~1 when absent *)
+val parseObjCorners : string -> mesh * corner vector   (* 3 corners per triangle *)
+
 type material =
   { name : string, ambient : Glm.Vec3.t, diffuse : Glm.Vec3.t, specular : Glm.Vec3.t }
 val parseMtl : string -> material list
@@ -68,8 +71,11 @@ val triCount    : mesh -> int
 ```
 
 Faces are fan-triangulated and indices normalized to 0-based on parse. Malformed
-input (out-of-range index, face with fewer than 3 vertices, non-numeric data,
-missing PLY header) raises `Mesh msg`. Integer fields (indices, PLY counts) are
+input (out-of-range index, face with fewer than 3 vertices, non-numeric data, a
+statement with too few fields, truncated PLY body, bad or missing PLY header)
+raises `Mesh msg`. OBJ numbers `v`, `vt` and `vn` independently, so `tris` index
+only the positions; `parseObjCorners` also gives each triangle corner's texcoord
+and normal index. Integer fields (indices, PLY counts) are
 parsed via `IntInf` and bounded to the fixed 32-bit range
 `[-2147483648, 2147483647]`, so an oversized numeric field raises `Mesh`
 identically on MLton (32-bit `int`) and Poly/ML (63-bit `int`) instead of
