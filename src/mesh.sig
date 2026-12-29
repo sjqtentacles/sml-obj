@@ -35,7 +35,8 @@ sig
      (#) and blank lines, CRLF or LF. The returned `tris` index into the parsed
      positions only. OBJ numbers v, vt and vn independently, so the normals and
      texcoords arrays are in file order and need not be parallel to the
-     positions; use `parseObjCorners` to look them up. A `v`, `vn` or `vt`
+     positions; use `parseObjCorners` to look them up. The vt and vn indices of a
+     face must be integers but are otherwise not checked here. A `v`, `vn` or `vt`
      statement with too few fields raises `Mesh`. *)
   val parseObj : string -> mesh
 
@@ -44,7 +45,8 @@ sig
   type corner = { v : int, vt : int, vn : int }
 
   (* As `parseObj`, plus the corners of all triangles: 3 * triCount entries,
-     where entries 3i, 3i+1 and 3i+2 belong to a, b and c of triangle i. *)
+     where entries 3i, 3i+1 and 3i+2 belong to a, b and c of triangle i. A vt or
+     vn index that names no earlier `vt` or `vn` line raises `Mesh`. *)
   val parseObjCorners : string -> mesh * corner vector
 
   (* A single material from a .mtl file. *)

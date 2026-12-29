@@ -77,19 +77,40 @@ struct
           (* some Basis versions raise on a huge exponent *)
           handle Overflow => if eneg then 0.0 else bad ()
         end
+      val nan = Real.posInf - Real.posInf
+      fun lower ss = String.map Char.toLower (Substring.string ss)
+      (* what follows the "#" of "1.#IND", "1.#QNAN0", "1.#INF00": the way older
+         Microsoft C libraries print non-finite numbers *)
+      fun microsoft r =
+        let val (tag, rest) = Substring.splitl Char.isAlpha r
+        in
+          if not (Substring.isEmpty (Substring.dropl Char.isDigit rest)) then bad ()
+          else
+            case lower tag of
+              "inf" => Real.posInf
+            | "ind" => nan
+            | "qnan" => nan
+            | "snan" => nan
+            | _ => bad ()
+        end
       val x =
         if Substring.isEmpty whole andalso Substring.isEmpty frac then
-          case String.map Char.toLower (Substring.string body) of
+          case lower body of
             "inf" => Real.posInf
           | "infinity" => Real.posInf
-          | "nan" => Real.posInf - Real.posInf
-          | _ => bad ()
+          | "nan" => nan
+          | w =>
+              (* C also prints a tag, as in "-nan(ind)" *)
+              if String.isPrefix "nan(" w andalso String.isSuffix ")" w then nan
+              else bad ()
         else
           case Substring.getc r2 of
             NONE => finite (case Real.fromString mantissa of
                               SOME x => x | NONE => bad ())
           | SOME (c, r) =>
-              if c = #"e" orelse c = #"E" then finite (exponent r) else bad ()
+              if c = #"e" orelse c = #"E" then finite (exponent r)
+              else if c = #"#" then microsoft r
+              else bad ()
     in
       if neg then ~ x else x
     end
@@ -137,11 +158,14 @@ struct
 
   (* Parse one face vertex token "v", "v/vt", "v//vn", or "v/vt/vn", resolving
      each index against the count of its own attribute. An absent (or empty)
-     vt/vn is ~1. *)
-  fun faceCorner (tok, nPos, nTex, nNor) =
+     vt/vn is ~1. Unless `strict`, vt/vn only have to be integers: the caller
+     does not use them, and some exporters write them without the vt/vn lines. *)
+  fun faceCorner strict (tok, nPos, nTex, nNor) =
     let
       fun optional ("", _) = ~1
-        | optional (t, count) = resolveIndex (parseInt t, count)
+        | optional (t, count) =
+            let val i = parseInt t
+            in if strict then resolveIndex (i, count) else ~1 end
       fun position "" = raise Mesh "OBJ face: empty vertex index"
         | position t = resolveIndex (parseInt t, nPos)
     in
@@ -153,7 +177,7 @@ struct
       | _ => raise Mesh ("OBJ face: bad vertex " ^ tok)
     end
 
-  fun parseObjCorners text =
+  fun readObj strict text =
     let
       val posR = ref ([] : Glm.Vec3.t list)   (* reversed accumulators *)
       val norR = ref ([] : Glm.Vec3.t list)
@@ -173,7 +197,7 @@ struct
 
       fun handleFace ws =
         let
-          val verts = List.map (fn t => faceCorner (t, !nPos, !nTex, !nNor)) ws
+          val verts = List.map (fn t => faceCorner strict (t, !nPos, !nTex, !nNor)) ws
         in
           case verts of
             (v0 :: v1 :: v2 :: rest) =>
@@ -213,7 +237,8 @@ struct
         Vector.fromList (List.rev (!corR)) )
     end
 
-  fun parseObj text = #1 (parseObjCorners text)
+  val parseObjCorners = readObj true
+  fun parseObj text = #1 (readObj false text)
 
   (* ---------- MTL ---------- *)
 
@@ -246,8 +271,10 @@ struct
               (case !cur of SOME m => (#ks m) := Glm.Vec3.v (parseReal r, parseReal g, parseReal b) | NONE => ())
           | ["newmtl"] => tooFew ln
           | [k, r, _] =>
-              (* a colour with two components; "spectral file" is not one *)
-              if (k = "Ka" orelse k = "Kd" orelse k = "Ks") andalso r <> "spectral"
+              (* a colour with two components; "spectral file" and "xyz x" are
+                 not one *)
+              if (k = "Ka" orelse k = "Kd" orelse k = "Ks")
+                 andalso r <> "spectral" andalso r <> "xyz"
               then tooFew ln else ()
           | _ => ()
     in
@@ -375,7 +402,7 @@ struct
 
     (* A body reader consumes one scalar at a time, in file order. `num` gives
        its value as a real, which is exact for every integer type; `skip` only
-       steps over it. Both raise `Mesh` at the end of the data. *)
+       steps over it, without looking at the value. Both raise `Mesh` at the end of the data. *)
     type reader = { num : scalar -> real, skip : scalar -> unit }
 
     fun binaryReader (v, start) : reader =
@@ -412,14 +439,17 @@ struct
       let
         val body = Byte.bytesToString (W8S.vector (W8S.slice (v, start, NONE)))
         val cursor = ref (String.tokens Char.isSpace body)
-        fun num t =
+        fun next () =
           case !cursor of
             [] => raise Mesh "PLY: unexpected end of body"
-          | (s :: rest) =>
-              ( cursor := rest
-              ; if isFloat t then parseReal s
-                else Real.fromLargeInt (parseLarge (~2147483648, 4294967295) s) )
-      in { num = num, skip = ignore o num } end
+          | (s :: rest) => (cursor := rest; s)
+        fun num t =
+          let val s = next ()
+          in
+            if isFloat t then parseReal s
+            else Real.fromLargeInt (parseLarge (~2147483648, 4294967295) s)
+          end
+      in { num = num, skip = fn _ => ignore (next ()) } end
   in
     fun parsePly v =
       let

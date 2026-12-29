@@ -29,5 +29,7 @@ struct
       val () = checkMesh "Kd 0.5x" (fn () => M.parseMtl "newmtl a\nKd 0.5x 0 0\n")
       val () = Harness.checkInt "Ka spectral is still ignored"
                  (1, List.length (M.parseMtl "newmtl a\nKa spectral file.rfl\n"))
+      val () = Harness.checkInt "Kd xyz with one value is still ignored"
+                 (1, List.length (M.parseMtl "newmtl a\nKd xyz 0.5\n"))
     in () end
 end

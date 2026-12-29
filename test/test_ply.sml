@@ -114,6 +114,11 @@ struct
                   trisOf (ply (ascii ^ "element vertex 4\n" ^ xyz
                                ^ "element face 1\nproperty list uchar float texcoord\n" ^ list
                                ^ "end_header\n" ^ quad ^ "2 0.5 0.5 3 0 1 2\n")))
+      val odd = ply (ascii ^ "element vertex 3\n" ^ xyz
+                     ^ "property uchar red\nproperty uint id\nend_header\n"
+                     ^ "0 0 0 0.5 9999999999\n1 0 0 1.0 1\n0 1 0 0.25 2\n")
+      val () = checkV3 "ascii: values of skipped properties are not checked"
+                 (0.0, 1.0, 0.0) (nth (#positions odd, 2))
       val faceFirst = ply (ascii ^ "element face 1\n" ^ list ^ "element vertex 4\n" ^ xyz
                            ^ "end_header\n3 0 1 2\n" ^ quad)
       val () = Harness.checkIntList "faces before vertices" ([0,1,2], trisOf faceFirst)
