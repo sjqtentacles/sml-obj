@@ -69,6 +69,12 @@ struct
       val () = checkV3 "C-style spellings" (1.0, 0.5, ~25.0) (nth (#positions nums, 0))
       val () = checkV3 "signs and exponents" (100.0, 0.01, ~3.0) (nth (#positions nums, 1))
 
+      (* Poly/ML 5.9.2 reads these decimals as half their value. *)
+      val pows = nth (#positions (M.parseObj "v 2.220446049250313e-16 -9223372036854775808 1\n"), 0)
+      val () = Harness.check "powers of two are exact"
+                 (Real.== (V3.x pows, Math.pow (2.0, ~52.0))
+                  andalso Real.== (V3.y pows, ~ (Math.pow (2.0, 63.0))))
+
       val _ = Harness.section "OBJ corners"
       fun cornersOf src =
         Vector.foldr (fn ({ v, vt, vn }, acc) => v :: vt :: vn :: acc) []
