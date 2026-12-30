@@ -33,8 +33,21 @@ sig
   (* Parse OBJ text. Supports v / vt / vn, f with v, v/vt, v//vn, v/vt/vn forms,
      1-based and negative (relative) indices, quad+ face triangulation, comments
      (#) and blank lines, CRLF or LF. The returned `tris` index into the parsed
-     positions; normals/texcoords arrays are parallel where present. *)
+     positions only. OBJ numbers v, vt and vn independently, so the normals and
+     texcoords arrays are in file order and need not be parallel to the
+     positions; use `parseObjCorners` to look them up. The vt and vn indices of a
+     face must be integers but are otherwise not checked here. A `v`, `vn` or `vt`
+     statement with too few fields raises `Mesh`. *)
   val parseObj : string -> mesh
+
+  (* The attribute indices of one triangle corner (0-based); vt and vn are ~1
+     when the face does not give them. *)
+  type corner = { v : int, vt : int, vn : int }
+
+  (* As `parseObj`, plus the corners of all triangles: 3 * triCount entries,
+     where entries 3i, 3i+1 and 3i+2 belong to a, b and c of triangle i. A vt or
+     vn index that names no earlier `vt` or `vn` line raises `Mesh`. *)
+  val parseObjCorners : string -> mesh * corner vector
 
   (* A single material from a .mtl file. *)
   type material =
@@ -49,7 +62,9 @@ sig
 
   (* Parse PLY (format ascii 1.0 or binary_little_endian 1.0). Reads the
      `vertex` element's x/y/z (and nx/ny/nz, s/t or u/v if present) and the
-     `face` element's vertex_indices list, triangulating polygons. *)
+     `face` element's vertex_indices list, triangulating polygons. Elements may
+     come in any order; other elements and properties are skipped. Normals and
+     texcoords, where present, are parallel to the positions. *)
   val parsePly : Word8Vector.vector -> mesh
 
   (* --- buffer views --- *)

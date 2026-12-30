@@ -17,5 +17,14 @@ struct
   fun checkTri name (a, b, c) (t : M.tri) =
     Harness.check name (#a t = a andalso #b t = b andalso #c t = c)
 
+  (* only `Mesh` counts; any other exception is named in the failure *)
+  fun checkMesh name thunk =
+    Harness.checkString name
+      ("Mesh", (ignore (thunk ()); "no exception")
+               handle M.Mesh _ => "Mesh" | e => exnName e)
+
+  fun trisOf (m : M.mesh) =
+    Vector.foldr (fn ({ a, b, c }, acc) => a :: b :: c :: acc) [] (#tris m)
+
   fun nth (vec, i) = Vector.sub (vec, i)
 end

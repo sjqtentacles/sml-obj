@@ -17,6 +17,8 @@ struct
       texcoords : Glm.Vec2.t vector,
       tris      : tri vector }
 
+  type corner = { v : int, vt : int, vn : int }
+
   type material =
     { name : string,
       ambient  : Glm.Vec3.t,
@@ -38,10 +40,119 @@ struct
 
   fun words ln = String.tokens Char.isSpace ln
 
-  fun parseReal s =
+  (* an optional sign, true for minus, and what follows it *)
+  fun sign ss =
+    case Substring.getc ss of
+      SOME (#"-", r) => (true, r)
+    | SOME (#"~", r) => (true, r)
+    | SOME (#"+", r) => (false, r)
+    | _ => (false, ss)
+
+  (* Real.fromString, but right on Poly/ML 5.9.2 for arm64 too: that returns
+     half the value of many decimals that round to a power of two, such as
+     2.220446049250313E~16 or 9223372036854775808.0. Text cut to 3 significant
+     digits is not misread and is at most 1% low, which is enough to tell. Where
+     Real.fromString is right this changes nothing. *)
+  fun realFromString s =
     case Real.fromString s of
-      SOME r => r
-    | NONE => raise Mesh ("expected a real number, got: " ^ s)
+      NONE => NONE
+    | SOME r =>
+        if not (Real.== (Real.abs (#man (Real.toManExp r)), 0.5)) then SOME r
+        else
+          let
+            fun cut (_, []) = []
+              | cut (n, c :: cs) =
+                  if c = #"e" orelse c = #"E" then c :: cs
+                  else if not (Char.isDigit c) orelse (n = 0 andalso c = #"0")
+                  then c :: cut (n, cs)
+                  else (if n < 3 then c else #"0") :: cut (n + 1, cs)
+          in
+            case Real.fromString (String.implode (cut (0, String.explode s))) of
+              SOME low => if Real.abs low > 1.5 * Real.abs r then SOME (2.0 * r) else SOME r
+            | NONE => SOME r
+          end
+
+  (* The whole token must be a number. `Real.fromString` would accept any
+     numeric prefix and stop at "1." or "1.e5", so the C-style syntax is checked
+     here and handed over in SML form. *)
+  fun parseReal s =
+    let
+      fun bad () = raise Mesh ("expected a real number, got: " ^ s)
+      val (neg, body) = sign (Substring.full s)
+      val (whole, r1) = Substring.splitl Char.isDigit body
+      val (frac, r2) =
+        case Substring.getc r1 of
+          SOME (#".", r) => Substring.splitl Char.isDigit r
+        | _ => (Substring.full "", r1)
+      fun digits ss = if Substring.isEmpty ss then "0" else Substring.string ss
+      val mantissa = digits whole ^ "." ^ digits frac
+      fun finite x = if Real.isFinite x then x else bad ()
+      fun exponent r =
+        let
+          val (eneg, r') = sign r
+          val (ds, rest) = Substring.splitl Char.isDigit r'
+          val () = if Substring.isEmpty ds orelse not (Substring.isEmpty rest)
+                   then bad () else ()
+        in
+          (case realFromString (mantissa ^ (if eneg then "e~" else "e")
+                                 ^ Substring.string ds) of
+             SOME x => x
+           | NONE => bad ())
+          (* some Basis versions raise on a huge exponent *)
+          handle Overflow => if eneg then 0.0 else bad ()
+        end
+      val nan = Real.posInf - Real.posInf
+      fun lower ss = String.map Char.toLower (Substring.string ss)
+      (* what follows the "#" of "1.#IND", "1.#QNAN0", "1.#INF00": the way older
+         Microsoft C libraries print non-finite numbers *)
+      fun microsoft r =
+        let val (tag, rest) = Substring.splitl Char.isAlpha r
+        in
+          if not (Substring.isEmpty (Substring.dropl Char.isDigit rest)) then bad ()
+          else
+            case lower tag of
+              "inf" => Real.posInf
+            | "ind" => nan
+            | "qnan" => nan
+            | "snan" => nan
+            | _ => bad ()
+        end
+      val x =
+        if Substring.isEmpty whole andalso Substring.isEmpty frac then
+          case lower body of
+            "inf" => Real.posInf
+          | "infinity" => Real.posInf
+          | "nan" => nan
+          | w =>
+              (* C also prints a tag, as in "-nan(ind)" *)
+              if String.isPrefix "nan(" w andalso String.isSuffix ")" w then nan
+              else bad ()
+        else
+          case Substring.getc r2 of
+            NONE => finite (case realFromString mantissa of
+                              SOME x => x | NONE => bad ())
+          | SOME (c, r) =>
+              if c = #"e" orelse c = #"E" then finite (exponent r)
+              else if c = #"#" then microsoft r
+              else bad ()
+    in
+      if neg then ~ x else x
+    end
+
+  (* The whole token must be an integer in [lo, hi]. *)
+  fun parseLarge (lo, hi) s =
+    let
+      fun bad () = raise Mesh ("expected an integer, got: " ^ s)
+      val (_, ds) = sign (Substring.full s)
+    in
+      if Substring.isEmpty ds
+         orelse not (Substring.isEmpty (Substring.dropl Char.isDigit ds))
+      then bad ()
+      else
+        case IntInf.fromString s of
+          SOME n => if n >= lo andalso n <= hi then n else bad ()
+        | NONE => bad ()
+    end
 
   (* Parse via IntInf and bound to the fixed 32-bit range so the result is
      identical on MLton (default 32-bit int) and Poly/ML (63-bit int): an
@@ -49,13 +160,11 @@ struct
      Overflow on MLton / silently accepting a huge value on Poly/ML. Mesh
      indices and counts always fit `int` on every target -- a real asset never
      has 2^31 vertices. *)
-  fun parseInt s =
-    case IntInf.fromString s of
-      SOME n =>
-        if n >= ~2147483648 andalso n <= 2147483647
-        then IntInf.toInt n
-        else raise Mesh ("expected an integer, got: " ^ s)
-    | NONE => raise Mesh ("expected an integer, got: " ^ s)
+  fun parseInt s = IntInf.toInt (parseLarge (~2147483648, 2147483647) s)
+
+  (* A statement cut short must not be skipped: a dropped vertex would renumber
+     every later one. *)
+  fun tooFew ln = raise Mesh ("too few fields in: " ^ ln)
 
   (* ---------- OBJ ---------- *)
 
@@ -71,42 +180,55 @@ struct
       else idx
     end
 
-  (* parse one face vertex token "v", "v/vt", "v//vn", or "v/vt/vn" into the
-     position index (the only one we thread into tris). counts = #positions. *)
-  fun faceVertPos (tok, nPos) =
+  (* Parse one face vertex token "v", "v/vt", "v//vn", or "v/vt/vn", resolving
+     each index against the count of its own attribute. An absent (or empty)
+     vt/vn is ~1. Unless `strict`, vt/vn only have to be integers: the caller
+     does not use them, and some exporters write them without the vt/vn lines. *)
+  fun faceCorner strict (tok, nPos, nTex, nNor) =
     let
-      val parts = String.fields (fn c => c = #"/") tok
+      fun optional ("", _) = ~1
+        | optional (t, count) =
+            let val i = parseInt t
+            in if strict then resolveIndex (i, count) else ~1 end
+      fun position "" = raise Mesh "OBJ face: empty vertex index"
+        | position t = resolveIndex (parseInt t, nPos)
     in
-      case parts of
-        (vs :: _) =>
-          if vs = "" then raise Mesh "OBJ face: empty vertex index"
-          else resolveIndex (parseInt vs, nPos)
-      | [] => raise Mesh "OBJ face: empty token"
+      case String.fields (fn c => c = #"/") tok of
+        [v] => { v = position v, vt = ~1, vn = ~1 }
+      | [v, vt] => { v = position v, vt = optional (vt, nTex), vn = ~1 }
+      | [v, vt, vn] =>
+          { v = position v, vt = optional (vt, nTex), vn = optional (vn, nNor) }
+      | _ => raise Mesh ("OBJ face: bad vertex " ^ tok)
     end
 
-  fun parseObj text =
+  fun readObj strict text =
     let
       val posR = ref ([] : Glm.Vec3.t list)   (* reversed accumulators *)
       val norR = ref ([] : Glm.Vec3.t list)
       val texR = ref ([] : Glm.Vec2.t list)
       val triR = ref ([] : tri list)
+      val corR = ref ([] : corner list)
       val nPos = ref 0
+      val nNor = ref 0
+      val nTex = ref 0
 
       fun addPos v = (posR := v :: !posR; nPos := !nPos + 1)
-      fun addNor v = norR := v :: !norR
-      fun addTex v = texR := v :: !texR
+      fun addNor v = (norR := v :: !norR; nNor := !nNor + 1)
+      fun addTex v = (texR := v :: !texR; nTex := !nTex + 1)
+      fun addTri (p : corner, q : corner, r : corner) =
+        ( triR := { a = #v p, b = #v q, c = #v r } :: !triR
+        ; corR := r :: q :: p :: !corR )
 
       fun handleFace ws =
         let
-          val verts = List.map (fn t => faceVertPos (t, !nPos)) ws
+          val verts = List.map (fn t => faceCorner strict (t, !nPos, !nTex, !nNor)) ws
         in
           case verts of
             (v0 :: v1 :: v2 :: rest) =>
               (* fan-triangulate: (v0, v_i, v_{i+1}) over [v1,v2,...] *)
               let
                 fun fan (prev, x :: xs) =
-                      ( triR := { a = v0, b = prev, c = x } :: !triR
-                      ; fan (x, xs) )
+                      (addTri (v0, prev, x); fan (x, xs))
                   | fan (_, []) = ()
               in fan (v1, v2 :: rest) end
           | _ => raise Mesh "OBJ face needs at least 3 vertices"
@@ -124,16 +246,23 @@ struct
               addTex (Glm.Vec2.v (parseReal x, parseReal y))
           | ("vt" :: x :: _) =>
               addTex (Glm.Vec2.v (parseReal x, 0.0))
+          | ("v" :: _) => tooFew ln
+          | ("vn" :: _) => tooFew ln
+          | ("vt" :: _) => tooFew ln
           | ("f" :: rest) => handleFace rest
           | (_ :: _) => ()   (* ignore o/g/s/usemtl/mtllib/etc. *)
           | [] => ()
     in
       List.app handleLine (lines text);
-      { positions = Vector.fromList (List.rev (!posR)),
-        normals   = Vector.fromList (List.rev (!norR)),
-        texcoords = Vector.fromList (List.rev (!texR)),
-        tris      = Vector.fromList (List.rev (!triR)) }
+      ( { positions = Vector.fromList (List.rev (!posR)),
+          normals   = Vector.fromList (List.rev (!norR)),
+          texcoords = Vector.fromList (List.rev (!texR)),
+          tris      = Vector.fromList (List.rev (!triR)) },
+        Vector.fromList (List.rev (!corR)) )
     end
+
+  val parseObjCorners = readObj true
+  fun parseObj text = #1 (readObj false text)
 
   (* ---------- MTL ---------- *)
 
@@ -164,6 +293,13 @@ struct
               (case !cur of SOME m => (#kd m) := Glm.Vec3.v (parseReal r, parseReal g, parseReal b) | NONE => ())
           | ("Ks" :: r :: g :: b :: _) =>
               (case !cur of SOME m => (#ks m) := Glm.Vec3.v (parseReal r, parseReal g, parseReal b) | NONE => ())
+          | ["newmtl"] => tooFew ln
+          | [k, r, _] =>
+              (* a colour with two components; "spectral file" and "xyz x" are
+                 not one *)
+              if (k = "Ka" orelse k = "Kd" orelse k = "Ks")
+                 andalso r <> "spectral" andalso r <> "xyz"
+              then tooFew ln else ()
           | _ => ()
     in
       List.app handleLine (lines text);
@@ -175,7 +311,8 @@ struct
 
   (* PLY support: format ascii 1.0 and binary_little_endian 1.0. We read the
      `vertex` element (x,y,z required; nx,ny,nz and s,t / u,v optional) and the
-     `face` element's list property of vertex indices, triangulating fans. *)
+     `face` element's list property of vertex indices, triangulating fans. Other
+     elements and properties are stepped over. *)
 
   local
     structure W8V = Word8Vector
@@ -208,232 +345,262 @@ struct
 
     type element = { name : string, count : int, props : prop list }
 
-    (* find the byte offset just past the "end_header\n". *)
-    fun headerEnd v =
+    fun isFloat t = t = F32 orelse t = F64
+
+    (* Split off the header: the words of each line up to the line that is just
+       "end_header", and the byte offset of the body after it. Lines end in LF
+       or CRLF, or in a lone CR when the first line does. *)
+    fun splitHeader v =
       let
         val n = W8V.length v
-        val needle = "end_header"
-        fun matchAt i =
+        val eol =
+          if n > 4 andalso W8V.sub (v, 3) = 0wx0D andalso W8V.sub (v, 4) <> 0wx0A
+          then 0wx0D else 0wx0A
+        fun lineAt i =
           let
-            fun go j = j >= String.size needle
-                       orelse (i + j < n
-                               andalso W8V.sub (v, i + j) = Byte.charToByte (String.sub (needle, j))
-                               andalso go (j + 1))
-          in go 0 end
-        fun scan i =
+            fun go j = if j >= n orelse W8V.sub (v, j) = eol then j else go (j + 1)
+            val j = go i
+          in
+            (words (Byte.bytesToString (W8S.vector (W8S.slice (v, i, SOME (j - i))))),
+             Int.min (j + 1, n))
+          end
+        fun loop (i, acc) =
           if i >= n then raise Mesh "PLY: no end_header"
-          else if matchAt i then
-            (* advance to the newline after end_header *)
-            let
-              fun toNl j = if j >= n then j
-                           else if W8V.sub (v, j) = 0wx0A then j + 1 else toNl (j + 1)
-            in toNl (i + String.size needle) end
-          else scan (i + 1)
-      in scan 0 end
-
-    (* read little-endian scalar at byte offset; return (realValue, intValue, nextOffset). *)
-    fun readScalar (v, off, t) =
-      let
-        fun u8 i = Word8.toInt (W8V.sub (v, i))
-        val sz = scalarSize t
-        fun uintLE k =
-          let
-            fun go (j, acc, mul) =
-              if j >= k then acc
-              else go (j + 1, acc + u8 (off + j) * mul,
-                       if j + 1 >= k then mul else mul * 256)
-          in go (0, 0, 1) end
+          else
+            case lineAt i of
+              (["end_header"], next) => (List.rev acc, next)
+            | (ws, next) => loop (next, ws :: acc)
       in
-        case t of
-          F32 =>
-            let
-              val w = Word32.fromInt (u8 off)
-                      + Word32.<< (Word32.fromInt (u8 (off+1)), 0w8)
-                      + Word32.<< (Word32.fromInt (u8 (off+2)), 0w16)
-                      + Word32.<< (Word32.fromInt (u8 (off+3)), 0w24)
-              val r = float32FromBits w
-            in (r, Real.round r, off + 4) end
-        | F64 => raise Mesh "PLY: binary double not supported"
-        | _ =>
-            let
-              val n = uintLE sz
-              val n =
-                case t of
-                  Int8  => if n >= 128 then n - 256 else n
-                | Int16 => if n >= 32768 then n - 65536 else n
-                | Int32 => if Word32.andb (Word32.fromInt n, 0wx80000000) <> 0w0
-                           then n - (65536 * 65536) else n
-                | _ => n
-            in (Real.fromInt n, n, off + sz) end
+        case lineAt 0 of
+          (["ply"], next) => loop (next, [])
+        | _ => raise Mesh "PLY: missing magic"
       end
 
-    and float32FromBits (w : Word32.word) =
+    (* The format name and the elements in declared order. *)
+    fun parseHeader hlines =
+      let
+        fun bad ws = raise Mesh ("PLY: bad header line: " ^ String.concatWith " " ws)
+        fun addProp (_, []) = raise Mesh "PLY: property outside an element"
+          | addProp (p, { name, count, props } :: es) =
+              { name = name, count = count, props = p :: props } :: es
+        fun go ([], fmt, elems) =
+              (fmt, List.rev (List.map
+                      (fn { name, count, props } =>
+                         { name = name, count = count, props = List.rev props })
+                      elems))
+          | go (ws :: rest, fmt, elems) =
+              case ws of
+                ("format" :: f :: _) => go (rest, SOME f, elems)
+              | ["format"] => bad ws
+              | ("element" :: nm :: cnt :: _) =>
+                  let val c = parseInt cnt
+                  in
+                    if c < 0 then bad ws
+                    else go (rest, fmt, { name = nm, count = c, props = [] } :: elems)
+                  end
+              | ("element" :: _) => bad ws
+              | ("property" :: "list" :: ct :: et :: pn :: _) =>
+                  if isFloat (scalarOf ct) then bad ws
+                  else go (rest, fmt, addProp (List (pn, scalarOf ct, scalarOf et), elems))
+              | ("property" :: "list" :: _) => bad ws
+              | ("property" :: ty :: pn :: _) =>
+                  go (rest, fmt, addProp (Scalar (pn, scalarOf ty), elems))
+              | ("property" :: _) => bad ws
+              | _ => go (rest, fmt, elems)    (* comment, obj_info, blank *)
+      in go (hlines, NONE, []) end
+
+    fun float32FromBits (w : Word32.word) =
       let
         val sign = if Word32.andb (w, 0wx80000000) <> 0w0 then ~1.0 else 1.0
         val exp = Word32.toInt (Word32.andb (Word32.>> (w, 0w23), 0wxFF))
         val mant = Word32.toInt (Word32.andb (w, 0wx7FFFFF))
       in
-        if exp = 0 then
+        if exp = 255 then
+          (if mant = 0 then sign * Real.posInf else Real.posInf - Real.posInf)
+        else if exp = 0 then
           sign * Math.pow (2.0, ~126.0) * (Real.fromInt mant / Math.pow (2.0, 23.0))
         else
           sign * Math.pow (2.0, Real.fromInt (exp - 127))
                * (1.0 + Real.fromInt mant / Math.pow (2.0, 23.0))
       end
+
+    (* A body reader consumes one scalar at a time, in file order. `num` gives
+       its value as a real, which is exact for every integer type; `skip` only
+       steps over it, without looking at the value. Both raise `Mesh` at the end of the data. *)
+    type reader = { num : scalar -> real, skip : scalar -> unit }
+
+    fun binaryReader (v, start) : reader =
+      let
+        val off = ref start
+        fun advance t =
+          let val i = !off and sz = scalarSize t
+          in
+            if sz > W8V.length v - i then raise Mesh "PLY: unexpected end of body"
+            else (off := i + sz; i)
+          end
+        fun num t =
+          let
+            val i = advance t
+            fun u8 k = Word8.toInt (W8V.sub (v, i + k))
+            fun word k = Word32.<< (Word32.fromInt (u8 k), Word.fromInt (8 * k))
+            fun unsigned 0 = 0.0
+              | unsigned k = Real.fromInt (u8 (scalarSize t - k)) + 256.0 * unsigned (k - 1)
+            fun signed limit =
+              let val x = unsigned (scalarSize t)
+              in if x >= limit then x - 2.0 * limit else x end
+          in
+            case t of
+              F32 => float32FromBits (word 0 + word 1 + word 2 + word 3)
+            | F64 => raise Mesh "PLY: binary double not supported"
+            | Int8 => signed 128.0
+            | Int16 => signed 32768.0
+            | Int32 => signed 2147483648.0
+            | _ => unsigned (scalarSize t)
+          end
+      in { num = num, skip = ignore o advance } end
+
+    fun asciiReader (v, start) : reader =
+      let
+        val body = Byte.bytesToString (W8S.vector (W8S.slice (v, start, NONE)))
+        val cursor = ref (String.tokens Char.isSpace body)
+        fun next () =
+          case !cursor of
+            [] => raise Mesh "PLY: unexpected end of body"
+          | (s :: rest) => (cursor := rest; s)
+        fun num t =
+          let val s = next ()
+          in
+            if isFloat t then parseReal s
+            else Real.fromLargeInt (parseLarge (~2147483648, 4294967295) s)
+          end
+      in { num = num, skip = fn _ => ignore (next ()) } end
   in
     fun parsePly v =
       let
-        val hdrEnd = headerEnd v
-        val headerText =
-          Byte.bytesToString (W8S.vector (W8S.slice (v, 0, SOME hdrEnd)))
-        val hlines = List.filter (fn l => l <> "")
-                       (List.map (fn l => l) (lines headerText))
-        val () = case hlines of
-                   (h :: _) => if String.isPrefix "ply" h then ()
-                               else raise Mesh "PLY: missing magic"
-                 | [] => raise Mesh "PLY: empty header"
+        val (hlines, bodyStart) = splitHeader v
+        val (fmt, elements) = parseHeader hlines
+        val { num, skip } =
+          case fmt of
+            SOME "ascii" => asciiReader (v, bodyStart)
+          | SOME "binary_little_endian" => binaryReader (v, bodyStart)
+          | SOME f => raise Mesh ("PLY: unsupported format " ^ f)
+          | NONE => raise Mesh "PLY: no format line"
 
-        (* parse format + element/property declarations *)
-        val fmtRef = ref "ascii"
-        fun parseHeader (ls, elems, curName, curCount, curProps) =
-          case ls of
-            [] => List.rev (case curName of
-                              SOME nm => { name = nm, count = curCount,
-                                           props = List.rev curProps } :: elems
-                            | NONE => elems)
-          | (l :: rest) =>
-              (case words l of
-                 ("format" :: f :: _) => (fmtRef := f; parseHeader (rest, elems, curName, curCount, curProps))
-               | ("element" :: nm :: cnt :: _) =>
-                   let
-                     val elems' = case curName of
-                                    SOME pn => { name = pn, count = curCount,
-                                                 props = List.rev curProps } :: elems
-                                  | NONE => elems
-                   in parseHeader (rest, elems', SOME nm, parseInt cnt, []) end
-               | ("property" :: "list" :: ct :: et :: pn :: _) =>
-                   parseHeader (rest, elems, curName, curCount,
-                                List (pn, scalarOf ct, scalarOf et) :: curProps)
-               | ("property" :: ty :: pn :: _) =>
-                   parseHeader (rest, elems, curName, curCount,
-                                Scalar (pn, scalarOf ty) :: curProps)
-               | _ => parseHeader (rest, elems, curName, curCount, curProps))
-        val elements = parseHeader (hlines, [], NONE, 0, [])
-        val binary = String.isPrefix "binary_little_endian" (!fmtRef)
-        val ascii = String.isPrefix "ascii" (!fmtRef)
-        val () = if binary orelse ascii then ()
-                 else raise Mesh ("PLY: unsupported format " ^ !fmtRef)
-
-        fun findElem nm = List.find (fn e => #name e = nm) elements
-        val vElem = case findElem "vertex" of SOME e => e | NONE => raise Mesh "PLY: no vertex element"
-        val fElem = findElem "face"
+        val vElem = case List.find (fn e => #name e = "vertex") elements of
+                      SOME e => e
+                    | NONE => raise Mesh "PLY: no vertex element"
+        val nVerts = #count vElem
+        fun hasScalar nm =
+          List.exists (fn Scalar (n, _) => n = nm | _ => false) (#props vElem)
+        val () = if List.all hasScalar ["x", "y", "z"] then ()
+                 else raise Mesh "PLY: vertex element needs x, y and z"
 
         (* accumulate vertex attributes and faces *)
         val posR = ref ([] : Glm.Vec3.t list)
         val norR = ref ([] : Glm.Vec3.t list)
         val texR = ref ([] : Glm.Vec2.t list)
         val triR = ref ([] : tri list)
-        val hasN = List.exists (fn Scalar ("nx", _) => true | _ => false) (#props vElem)
-        val hasST = List.exists (fn Scalar (n, _) => n = "s" orelse n = "u" | _ => false) (#props vElem)
+        val hasN = hasScalar "nx"
+        val hasST = hasScalar "s" orelse hasScalar "u"
 
         fun emitVertex fields =
-          (* fields: (name -> real) lookups by position; we read by prop order *)
           let
-            fun get nm = case List.find (fn (n, _) => n = nm) fields of
-                           SOME (_, r) => r | NONE => 0.0
+            fun first p = case List.find (fn (n, _) => p n) fields of
+                            SOME (_, r) => r | NONE => 0.0
+            fun get nm = first (fn n => n = nm)
           in
             posR := Glm.Vec3.v (get "x", get "y", get "z") :: !posR;
             if hasN then norR := Glm.Vec3.v (get "nx", get "ny", get "nz") :: !norR else ();
             if hasST then texR := Glm.Vec2.v
-                           (case List.find (fn (n,_) => n="s" orelse n="u") fields of
-                              SOME (_, r) => r | NONE => 0.0,
-                            case List.find (fn (n,_) => n="t" orelse n="v") fields of
-                              SOME (_, r) => r | NONE => 0.0) :: !texR
+                           (first (fn n => n = "s" orelse n = "u"),
+                            first (fn n => n = "t" orelse n = "v")) :: !texR
             else ()
           end
 
         fun fanFace idxs =
           case idxs of
-            (i0 :: i1 :: rest) =>
+            (i0 :: i1 :: i2 :: rest) =>
               let fun fan (prev, x :: xs) =
                         (triR := { a = i0, b = prev, c = x } :: !triR; fan (x, xs))
                     | fan (_, []) = ()
-              in fan (i1, rest) end
+              in fan (i1, i2 :: rest) end
           | _ => raise Mesh "PLY: face with <3 vertices"
+
+        fun times (0, _) = ()
+          | times (k, f) = (f (); times (k - 1, f))
+
+        fun readCount t =
+          let val x = num t
+          in
+            if x < 0.0 orelse x > 2147483647.0 then raise Mesh "PLY: bad list count"
+            else Real.round x
+          end
+        fun readIndex t =
+          let val x = num t
+          in
+            if not (isFloat t) andalso x >= 0.0 andalso x < Real.fromInt nVerts then Real.round x
+            else raise Mesh "PLY: bad face index"
+          end
+        fun skipProp (Scalar (_, t)) = skip t
+          | skipProp (List (_, ct, et)) = times (readCount ct, fn () => skip et)
+
+        val wanted = ["x", "y", "z", "nx", "ny", "nz", "s", "t", "u", "v"]
+        fun readVertex () =
+          emitVertex
+            (List.mapPartial
+               (fn p as Scalar (nm, t) =>
+                     if List.exists (fn w => w = nm) wanted then SOME (nm, num t)
+                     else (skipProp p; NONE)
+                 | p => (skipProp p; NONE))
+               (#props vElem))
+
+        (* the vertex index list, by name or else the first list property *)
+        fun indexList props =
+          let
+            fun named (List (nm, _, _)) = nm = "vertex_indices" orelse nm = "vertex_index"
+              | named _ = false
+            fun isList (List _) = true
+              | isList _ = false
+          in
+            case List.find named props of
+              SOME p => p
+            | NONE =>
+                (case List.find isList props of
+                   SOME p => p
+                 | NONE => raise Mesh "PLY: face element lacks a list property")
+          end
+        fun readFace (props, indices) () =
+          List.app
+            (fn p as List (_, ct, et) =>
+                  if p = indices then
+                    let
+                      fun go (0, acc) = List.rev acc
+                        | go (k, acc) = go (k - 1, readIndex et :: acc)
+                    in fanFace (go (readCount ct, [])) end
+                  else skipProp p
+              | p => skipProp p)
+            props
+
+        (* The body holds the elements in the order the header declares them.
+           Only the first `vertex` and the first `face` element are used. *)
+        fun readElements (_, _, []) = ()
+          | readElements (seenV, seenF, { name, count, props } :: rest) =
+              if name = "vertex" andalso not seenV then
+                (times (count, readVertex); readElements (true, seenF, rest))
+              else if name = "face" andalso not seenF then
+                ( if count = 0 then ()
+                  else times (count, readFace (props, indexList props))
+                ; readElements (seenV, true, rest) )
+              else
+                ( if List.null props then ()
+                  else times (count, fn () => List.app skipProp props)
+                ; readElements (seenV, seenF, rest) )
       in
-        if ascii then
-          let
-            val bodyText =
-              Byte.bytesToString (W8S.vector (W8S.slice (v, hdrEnd, NONE)))
-            val toks = List.filter (fn t => t <> "")
-                         (String.tokens Char.isSpace bodyText)
-            val cursor = ref toks
-            fun next () = case !cursor of
-                            (t :: rest) => (cursor := rest; t)
-                          | [] => raise Mesh "PLY: unexpected end of body"
-            fun readScalarA t =
-              let val s = next () in
-                case t of
-                  F32 => parseReal s | F64 => parseReal s
-                | _ => Real.fromInt (parseInt s)
-              end
-            fun readVertex () =
-              let
-                val fields =
-                  List.map
-                    (fn Scalar (nm, t) => (nm, readScalarA t)
-                      | List _ => raise Mesh "PLY: list property in vertex unsupported")
-                    (#props vElem)
-              in emitVertex fields end
-            fun readFace () =
-                  (* assume a single list property (vertex_indices) *)
-                  let
-                    val cnt = Real.round (readScalarA UInt8)  (* count type read as number *)
-                    val idxs = List.tabulate (cnt, fn _ => Real.round (readScalarA Int32))
-                  in fanFace idxs end
-            val () = let fun go 0 = () | go k = (readVertex (); go (k - 1))
-                     in go (#count vElem) end
-            val () = case fElem of
-                       SOME fe => let fun go 0 = () | go k = (readFace (); go (k-1))
-                                  in go (#count fe) end
-                     | NONE => ()
-          in
-            { positions = Vector.fromList (List.rev (!posR)),
-              normals = Vector.fromList (List.rev (!norR)),
-              texcoords = Vector.fromList (List.rev (!texR)),
-              tris = Vector.fromList (List.rev (!triR)) }
-          end
-        else
-          let
-            val off = ref hdrEnd
-            fun rd t = let val (r, i, off') = readScalar (v, !off, t) in off := off'; (r, i) end
-            fun readVertex () =
-              let
-                val fields =
-                  List.map
-                    (fn Scalar (nm, t) => (nm, #1 (rd t))
-                      | List _ => raise Mesh "PLY: list property in vertex unsupported")
-                    (#props vElem)
-              in emitVertex fields end
-            fun readFace fe =
-              case #props fe of
-                (List (_, ct, et) :: _) =>
-                  let
-                    val (_, cnt) = rd ct
-                    val idxs = List.tabulate (cnt, fn _ => #2 (rd et))
-                  in fanFace idxs end
-              | _ => raise Mesh "PLY: face element lacks a list property"
-            val () = let fun go 0 = () | go k = (readVertex (); go (k-1))
-                     in go (#count vElem) end
-            val () = case fElem of
-                       SOME fe => let fun go 0 = () | go k = (readFace fe; go (k-1))
-                                  in go (#count fe) end
-                     | NONE => ()
-          in
-            { positions = Vector.fromList (List.rev (!posR)),
-              normals = Vector.fromList (List.rev (!norR)),
-              texcoords = Vector.fromList (List.rev (!texR)),
-              tris = Vector.fromList (List.rev (!triR)) }
-          end
+        readElements (false, false, elements);
+        { positions = Vector.fromList (List.rev (!posR)),
+          normals = Vector.fromList (List.rev (!norR)),
+          texcoords = Vector.fromList (List.rev (!texR)),
+          tris = Vector.fromList (List.rev (!triR)) }
       end
   end
 
